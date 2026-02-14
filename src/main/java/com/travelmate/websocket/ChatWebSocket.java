@@ -1,5 +1,8 @@
 package com.travelmate.websocket;
 
+import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,70 +28,130 @@ public class ChatWebSocket {
     private static final Gson gson = new Gson();
     private static ChatService chatService;
 
+    // 🔥 STATIC DEBUG: This PROVES the new class is loaded
+    static {
+        System.out.println("=========================================");
+        System.out.println("🔥 ChatWebSocket Class Loaded (v2.0)   🔥");
+        System.out.println("=========================================");
+    }
+
     public static void setChatService(ChatService service) {
         chatService = service;
+        System.out.println("✅ ChatService injected into WebSocket: " + (service != null));
     }
 
     @OnOpen
     public void onOpen(Session session) {
+        // 1. Log Connection Attempt
+        System.out.println("🔵 [WS-DEBUG] Connection Attempt...");
+
         String token = getQueryParam(session, "token");
 
-        if (token == null || !JwtUtil.isValid(token)) {
-            close(session, "Invalid authentication token");
+        // 2. Validate Token
+        if (token == null) {
+            System.err.println("❌ [WS-DEBUG] Token Missing in URL");
+            close(session, "Missing Token");
             return;
         }
 
+        if (!JwtUtil.isValid(token)) {
+            System.err.println("❌ [WS-DEBUG] Invalid Token: " + token);
+            close(session, "Invalid Token");
+            return;
+        }
+
+        // 3. Extract User
         UUID userId = JwtUtil.extractUserId(token);
         session.getUserProperties().put("userId", userId);
         ACTIVE_USERS.put(userId, session);
+
+        System.out.println("✅ [WS-DEBUG] User Connected: " + userId);
+
+        // 4. Offline Message Delivery
+        if (chatService != null) {
+            try {
+                System.out.println("🔍 [WS-DEBUG] Checking for unread messages...");
+                List<Message> unreadMessages = chatService.getUnreadMessages(userId);
+                
+                if (!unreadMessages.isEmpty()) {
+                    System.out.println("📤 [WS-DEBUG] Found " + unreadMessages.size() + " unread messages.");
+                    List<UUID> deliveredIds = new ArrayList<>();
+
+                    for (Message msg : unreadMessages) {
+                        OutgoingMessage out = new OutgoingMessage();
+                        out.from = msg.getSenderId();
+                        out.message = msg.getMessage();
+                        out.timestamp = Timestamp.valueOf(msg.getCreatedAt()).getTime();
+
+                        // Synchronous send to ensure order
+                        session.getBasicRemote().sendText(gson.toJson(out));
+                        deliveredIds.add(msg.getId());
+                    }
+
+                    // Mark as read
+                    chatService.markMessagesAsRead(deliveredIds);
+                    System.out.println("✅ [WS-DEBUG] Marked messages as read.");
+                } else {
+                    System.out.println("📭 [WS-DEBUG] No unread messages.");
+                }
+            } catch (Exception e) {
+                System.err.println("❌ [WS-DEBUG] Error in offline delivery: " + e.getMessage());
+                e.printStackTrace();
+            }
+        } else {
+            System.err.println("⚠️ [WS-DEBUG] ChatService is NULL!");
+        }
     }
 
     @OnMessage
     public void onMessage(String payload, Session senderSession) {
         try {
             UUID senderId = (UUID) senderSession.getUserProperties().get("userId");
-            if (senderId == null) return;
+            if (senderId == null) {
+                System.err.println("❌ [WS-DEBUG] Message rejected: No senderId found in session.");
+                return;
+            }
 
             ChatPayload msg = gson.fromJson(payload, ChatPayload.class);
             UUID receiverId = msg.to;
-            
             String conversationId = ConversationUtil.buildConversationId(senderId, receiverId);
-
             long timestamp = System.currentTimeMillis();
-            sendToUser(receiverId, senderId, msg.message, timestamp);
-            // sendToUser(senderId, senderId, msg.message, timestamp); // Echo disabled
 
+            System.out.println("📨 [WS-DEBUG] Msg from " + senderId + " to " + receiverId);
+
+            // 1. Send Online
+            boolean sentOnline = sendToUser(receiverId, senderId, msg.message, timestamp);
+            
+            // 2. Save DB
             Message message = new Message();
             message.setSenderId(senderId);
             message.setReceiverId(receiverId);
             message.setConversationId(conversationId);
             message.setMessage(msg.message);
+            message.setReadStatus(sentOnline); // If sent online, mark read immediately
 
-            if (chatService == null) {
-                System.err.println("CRITICAL: chatService is NULL. Dependency injection failed.");
-            } else {
+            if (chatService != null) {
                 chatService.saveMessageAsync(message);
             }
 
         } catch (Exception e) {
-            System.err.println("WebSocket onMessage Error:");
             e.printStackTrace();
         }
     }
 
-   
-
-    private void sendToUser(UUID to, UUID from, String text, long timestamp) {
+    private boolean sendToUser(UUID to, UUID from, String text, long timestamp) {
         Session session = ACTIVE_USERS.get(to);
-
         if (session != null && session.isOpen()) {
             OutgoingMessage out = new OutgoingMessage();
             out.from = from;
             out.message = text;
             out.timestamp = timestamp;
-
             session.getAsyncRemote().sendText(gson.toJson(out));
+            System.out.println("⚡ [WS-DEBUG] Sent online to " + to);
+            return true;
         }
+        System.out.println("💤 [WS-DEBUG] User " + to + " is offline. Storing as unread.");
+        return false;
     }
 
     @OnClose
@@ -96,16 +159,17 @@ public class ChatWebSocket {
         UUID userId = (UUID) session.getUserProperties().get("userId");
         if (userId != null) {
             ACTIVE_USERS.remove(userId);
+            System.out.println("❌ [WS-DEBUG] Disconnected: " + userId);
         }
     }
 
     @OnError
     public void onError(Session session, Throwable error) {
-        System.err.println("WebSocket Protocol Error:");
-        error.printStackTrace();
+        System.err.println("❌ [WS-DEBUG] Error: " + error.getMessage());
     }
 
     private String getQueryParam(Session session, String key) {
+        if (session.getRequestParameterMap() == null) return null;
         return session.getRequestParameterMap()
                 .getOrDefault(key, java.util.List.of())
                 .stream()
@@ -119,14 +183,6 @@ public class ChatWebSocket {
         } catch (Exception ignored) {}
     }
 
-    static class ChatPayload {
-        UUID to;
-        String message;
-    }
-
-    static class OutgoingMessage {
-        UUID from;
-        String message;
-        long timestamp;
-    }
+    static class ChatPayload { UUID to; String message; }
+    static class OutgoingMessage { UUID from; String message; long timestamp; }
 }
